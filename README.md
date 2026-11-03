@@ -43,6 +43,8 @@ Download from [Releases](https://github.com/CBR0/calc/releases):
   `Enter`/`=`, showing `2+2=` on top and `4` below
 - Immediate (left-to-right) evaluation, like Windows Standard, plus `%`,
   `x²`, `√`, `1/x`, `+/-`, `CE`, `C` and `⌫`
+- Exact decimal arithmetic and plain-notation results (no `E-09`): all
+  digits are shown, and negative results keep the sign
 - `=` repeats the last operation
 - The display is a real text field: select, copy (`Ctrl+C`), paste (`Ctrl+V`)
   and type directly into it; pasted numbers in either format are accepted

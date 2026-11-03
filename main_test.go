@@ -21,6 +21,90 @@ func typeExpr(c *calculator, s string) {
 	}
 }
 
+func TestSmallDifferencePlainDecimal(t *testing.T) {
+	c := newCalculator()
+	typeExpr(c, "0.000625471-0.000625462")
+	c.Equals()
+	// Regression: this used to show 8.99999999992E-09.
+	if got := c.Display(); got != "0.000000009" {
+		t.Fatalf("small difference = %q, want 0.000000009", got)
+	}
+	if got := c.Expr(); got != "0.000625471−0.000625462=" {
+		t.Fatalf("small difference hist = %q, want 0.000625471−0.000625462=", got)
+	}
+	// The sign must survive too.
+	c.ClearAll()
+	typeExpr(c, "0.000625462-0.000625471")
+	c.Equals()
+	if got := c.Display(); got != "−0.000000009" {
+		t.Fatalf("negative small difference = %q, want −0.000000009", got)
+	}
+}
+
+func TestPlainDecimalNoExponent(t *testing.T) {
+	c := newCalculator()
+	c.UserEdit("1E-12", "")
+	c.Equals()
+	if got := c.Display(); got != "0.000000000001" {
+		t.Fatalf("1E-12 = %q, want 0.000000000001", got)
+	}
+	c.ClearAll()
+	c.UserEdit("123456789012345", "")
+	c.Equals()
+	if got := c.Display(); got != "123,456,789,012,345" {
+		t.Fatalf("big number = %q, want 123,456,789,012,345", got)
+	}
+}
+
+func TestDecimalArithmeticExact(t *testing.T) {
+	c := newCalculator()
+	typeExpr(c, "0.1+0.2")
+	c.Equals()
+	if got := c.Display(); got != "0.3" {
+		t.Fatalf("0.1+0.2 = %q, want 0.3", got)
+	}
+	// Repeating decimals keep maxSigDigits significant digits, no exponent.
+	c.ClearAll()
+	typeExpr(c, "1÷3")
+	c.Equals()
+	if got := c.Display(); got != "0.3333333333333333" {
+		t.Fatalf("1÷3 = %q, want 0.3333333333333333", got)
+	}
+}
+
+func TestNegativeResult(t *testing.T) {
+	c := newCalculator()
+	typeExpr(c, "2-5")
+	c.Equals()
+	if got := c.Display(); got != "−3" {
+		t.Fatalf("2-5 = %q, want −3", got)
+	}
+	if got := c.Expr(); got != "2−5=" {
+		t.Fatalf("2-5 hist = %q, want 2−5=", got)
+	}
+}
+
+func TestHistoryGrouping(t *testing.T) {
+	c := newCalculator()
+	typeExpr(c, "1234+1")
+	c.Equals()
+	if got := c.Expr(); got != "1,234+1=" {
+		t.Fatalf("history = %q, want 1,234+1=", got)
+	}
+	c.SetSep(',')
+	if got := c.Expr(); got != "1.234+1=" {
+		t.Fatalf("history BR = %q, want 1.234+1=", got)
+	}
+	// Repeat "=" keeps the spaces around the operation.
+	c2 := newCalculator()
+	typeExpr(c2, "2+3")
+	c2.Equals()
+	c2.Equals()
+	if got := c2.Expr(); got != "5 + 3 =" {
+		t.Fatalf("repeat history = %q, want 5 + 3 =", got)
+	}
+}
+
 func TestBasicOps(t *testing.T) {
 	c := newCalculator()
 	typeExpr(c, "12+3")

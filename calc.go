@@ -2,8 +2,7 @@ package main
 
 import (
 	"fmt"
-	"math"
-	"strconv"
+	"math/big"
 	"strings"
 	"unicode/utf8"
 )
@@ -14,11 +13,11 @@ import (
 // with immediate semantics (Windows standard style, no precedence) and
 // shows "expr=" on top and the result below.
 type calculator struct {
-	text      string // canonical expression being edited; "" = empty
-	hist      string // canonical history after Enter, e.g. "2+2="; "" = none
-	evaluated bool   // display shows a freshly computed result
-	lastOp    string // last binary operation (to repeat "=")
-	lastVal   float64
+	text      string   // canonical expression being edited; "" = empty
+	hist      string   // canonical history after Enter, e.g. "2+2="; "" = none
+	evaluated bool     // display shows a freshly computed result
+	lastOp    string   // last binary operation (to repeat "=")
+	lastVal   *big.Rat // exact value of the last operand
 	err       bool
 	errMsg    string
 	sep       byte // decimal separator: '.' (US) or ',' (BR)
@@ -61,13 +60,46 @@ func (c *calculator) Expr() string {
 	if c.hist == "" {
 		return ""
 	}
-	// canonical hist ("2+2=") grouped for display.
-	h := strings.TrimSuffix(c.hist, "=")
-	g := groupExpression(h, c.sep)
-	if strings.HasSuffix(c.hist, "=") {
-		g += "="
+	// canonical hist ("2+2=" or "5 + 3 ="), grouped for display.
+	return groupHistory(c.hist, c.sep)
+}
+
+// groupHistory groups the numeric tokens of a canonical history line while
+// preserving the spaces and symbols around them ("5 + 3 =" stays spaced).
+func groupHistory(s string, sep byte) string {
+	rs := []rune(s)
+	var b strings.Builder
+	for i := 0; i < len(rs); {
+		r := rs[i]
+		if (r >= '0' && r <= '9') ||
+			((r == '−' || r == '-') && i+1 < len(rs) &&
+				((rs[i+1] >= '0' && rs[i+1] <= '9') || rs[i+1] == '.' || rs[i+1] == ',')) {
+			start := i
+			if r == '−' || r == '-' {
+				i++
+			}
+			for i < len(rs) {
+				ch := rs[i]
+				if (ch >= '0' && ch <= '9') || ch == '.' || ch == ',' || ch == '%' {
+					i++
+					continue
+				}
+				if ch == 'e' || ch == 'E' {
+					i++
+					if i < len(rs) && (rs[i] == '+' || rs[i] == '-' || rs[i] == '−') {
+						i++
+					}
+					continue
+				}
+				break
+			}
+			b.WriteString(groupDigits(string(rs[start:i]), sep))
+			continue
+		}
+		b.WriteRune(r)
+		i++
 	}
-	return g
+	return b.String()
 }
 
 func isBinOpRune(r rune) bool {
@@ -77,8 +109,8 @@ func isBinOpRune(r rune) bool {
 func isDigitByte(b byte) bool { return b >= '0' && b <= '9' }
 
 // parseCanonNum reads a canonical number (no grouping, with sep).
-// It returns the value, whether it had a trailing %, and whether it had digits.
-func parseCanonNum(tok string, sep byte) (v float64, pct bool, ok bool) {
+// It returns the exact value, whether it had a trailing %, and whether it had digits.
+func parseCanonNum(tok string, sep byte) (v *big.Rat, pct bool, ok bool) {
 	t := strings.ReplaceAll(tok, "−", "-") // pretty unary → ASCII
 	if strings.HasSuffix(t, "%") {
 		pct = true
@@ -100,24 +132,19 @@ func parseCanonNum(tok string, sep byte) (v float64, pct bool, ok bool) {
 	}
 	s := b.String()
 	if !hasDigit(s) {
-		return 0, pct, false
+		return nil, pct, false
 	}
-	v, err := strconv.ParseFloat(s, 64)
-	if err != nil {
-		return 0, pct, false
+	v, ok = new(big.Rat).SetString(s)
+	if !ok {
+		return nil, pct, false
 	}
 	return v, pct, true
 }
 
 // fmt formats a number with the configured separator, without grouping
 // (the canonical form kept by the engine).
-func (c *calculator) fmt(v float64) string {
-	return formatSep(v, c.sep)
-}
-
-// fmtg formats a number for the history display, with grouping.
-func (c *calculator) fmtg(v float64) string {
-	return groupDigits(c.fmt(v), c.sep)
+func (c *calculator) fmt(v *big.Rat) string {
+	return formatRat(v, c.sep)
 }
 
 // groupDigits groups thousands for display: "6306.04879" → "6,306.04879"
@@ -174,50 +201,120 @@ func groupDigits(s string, sep byte) string {
 	return out
 }
 
-func formatSep(v float64, sep byte) string {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
+// maxSigDigits is how many significant digits a non-terminating decimal
+// (1/3, 2/7, …) shows. Terminating decimals are always shown in full.
+const maxSigDigits = 16
+
+// hundred is the percent divisor (kept exact by the rational engine).
+var hundred = big.NewRat(100, 1)
+
+// formatRat renders r as a plain decimal number — never scientific
+// notation. Terminating expansions ("9/1000000000" → "0.000000009") show
+// every digit; repeating ones are rounded to maxSigDigits significant
+// digits, while the engine keeps the exact fraction.
+func formatRat(r *big.Rat, sep byte) string {
+	if r == nil || r.Sign() == 0 {
 		return "0"
 	}
-	if v == 0 {
-		return "0"
-	}
-	abs := math.Abs(v)
 	var s string
-	if (abs >= 1e12 || abs < 1e-9) && v != 0 {
-		s = strconv.FormatFloat(v, 'E', 6, 64)
+	if places, exact := terminatingPlaces(r.Denom()); exact {
+		s = r.FloatString(places)
 	} else {
-		s = strconv.FormatFloat(v, 'G', 12, 64)
+		k := maxSigDigits - 1 - decimalExponent(r)
+		if k < 0 {
+			k = 0
+		}
+		s = trimFractionZeros(r.FloatString(k))
 	}
-	// 'G' sometimes uses 'e+'; normalize to 'E'
-	if strings.Contains(s, "e+") || strings.Contains(s, "e-") {
-		s = strings.ReplaceAll(s, "e+", "E+")
-		s = strings.ReplaceAll(s, "e-", "E-")
-		s = strings.ReplaceAll(s, "e", "E")
+	// The canonical expression uses the pretty minus (U+2212); keep the
+	// sign in that form so tokenizing/grouping the result does not drop it.
+	if strings.HasPrefix(s, "-") {
+		s = "−" + strings.TrimPrefix(s, "-")
 	}
 	if sep == ',' {
 		s = strings.ReplaceAll(s, ".", ",")
 	}
-	if s == "-0" || s == "-0,0" || s == "-0.0" {
-		return "0"
-	}
 	return s
 }
 
-func compute(a float64, op string, b float64) (float64, bool) {
+// terminatingPlaces reports how many decimal places den needs to expand
+// exactly (den = 2^a × 5^b) and whether it terminates at all.
+func terminatingPlaces(den *big.Int) (int, bool) {
+	rest := new(big.Int).Set(den)
+	two, five := big.NewInt(2), big.NewInt(5)
+	q, rem := new(big.Int), new(big.Int)
+	twos, fives := 0, 0
+	for {
+		q.QuoRem(rest, two, rem)
+		if rem.Sign() != 0 {
+			break
+		}
+		rest.Set(q)
+		twos++
+	}
+	for {
+		q.QuoRem(rest, five, rem)
+		if rem.Sign() != 0 {
+			break
+		}
+		rest.Set(q)
+		fives++
+	}
+	if rest.Cmp(big.NewInt(1)) != 0 {
+		return 0, false
+	}
+	return max(twos, fives), true
+}
+
+// decimalExponent returns floor(log10(|r|)) for r != 0.
+func decimalExponent(r *big.Rat) int {
+	num := new(big.Int).Abs(r.Num())
+	den := r.Denom()
+	e := len(num.String()) - len(den.String())
+	pow := new(big.Int)
+	ten := big.NewInt(10)
+	if e >= 0 {
+		pow.Exp(ten, big.NewInt(int64(e)), nil)
+		if num.Cmp(new(big.Int).Mul(pow, den)) < 0 {
+			e--
+		}
+	} else {
+		pow.Exp(ten, big.NewInt(int64(-e)), nil)
+		if new(big.Int).Mul(num, pow).Cmp(den) < 0 {
+			e--
+		}
+	}
+	return e
+}
+
+// trimFractionZeros removes the redundant zeros of a rounded decimal
+// ("0.3000" → "0.3") without touching the integer part.
+func trimFractionZeros(s string) string {
+	if !strings.Contains(s, ".") {
+		return s
+	}
+	s = strings.TrimRight(s, "0")
+	return strings.TrimSuffix(s, ".")
+}
+
+func compute(a *big.Rat, op string, b *big.Rat) (*big.Rat, bool) {
+	r := new(big.Rat)
 	switch op {
 	case "+":
-		return a + b, true
+		r.Add(a, b)
 	case "−", "-":
-		return a - b, true
+		r.Sub(a, b)
 	case "×", "*", "x":
-		return a * b, true
+		r.Mul(a, b)
 	case "÷", "/":
-		if b == 0 {
-			return 0, false
+		if b.Sign() == 0 {
+			return nil, false
 		}
-		return a / b, true
+		r.Quo(a, b)
+	default:
+		r.Set(b)
 	}
-	return b, true
+	return r, true
 }
 
 // etok is an expression token: a number (raw canonical form) or an operator.
@@ -341,10 +438,10 @@ func groupExpression(s string, sep byte) string {
 // A trailing operator without an operand repeats the accumulator
 // ("2+" → 2+2). It returns the result, the last (op, effective operand) to
 // repeat "=", and an error message ("" if ok). With no numbers → ok=false.
-func evalImmediate(toks []etok, sep byte) (acc float64, lastOp string, lastB float64, hasOp bool, errMsg string) {
+func evalImmediate(toks []etok, sep byte) (acc *big.Rat, lastOp string, lastB *big.Rat, hasOp bool, errMsg string) {
 	// Flatten: first number, then (op, number) pairs.
 	if len(toks) == 0 {
-		return 0, "", 0, false, ""
+		return nil, "", nil, false, ""
 	}
 	nums := []string{toks[0].text}
 	var ops []rune
@@ -361,38 +458,39 @@ func evalImmediate(toks []etok, sep byte) (acc float64, lastOp string, lastB flo
 		}
 	}
 	if len(nums) == 0 || (len(nums) == 1 && !hasDigit(nums[0])) {
-		return 0, "", 0, false, ""
+		return nil, "", nil, false, ""
 	}
 	v0, pct0, ok0 := parseCanonNum(nums[0], sep)
 	if !ok0 {
-		v0 = 0
+		v0 = new(big.Rat)
 	}
-	acc = v0
+	acc = new(big.Rat).Set(v0)
 	if pct0 {
-		acc = v0 / 100 // no left context: % = /100
+		acc.Quo(v0, hundred) // no left context: % = /100
 	}
 	for k, op := range ops {
-		var b float64
+		var b *big.Rat
 		if k+1 < len(nums) && hasDigit(nums[k+1]) {
 			v, pct, ok := parseCanonNum(nums[k+1], sep)
 			if !ok {
-				v = 0
+				v = new(big.Rat)
 			}
-			b = v
+			b = new(big.Rat).Set(v)
 			if pct {
 				if op == '+' || op == '−' {
-					b = acc * v / 100
+					b.Mul(acc, v)
+					b.Quo(b, hundred)
 				} else {
-					b = v / 100
+					b.Quo(v, hundred)
 				}
 			}
 		} else {
-			b = acc // trailing operator without operand: repeat the accumulator
+			b = new(big.Rat).Set(acc) // trailing operator without operand: repeat the accumulator
 		}
 		var ok bool
 		acc, ok = compute(acc, string(op), b)
 		if !ok {
-			return 0, "", 0, true, "Cannot divide by zero"
+			return nil, "", nil, true, "Cannot divide by zero"
 		}
 		lastOp, lastB, hasOp = string(op), b, true
 	}
@@ -906,7 +1004,7 @@ func (c *calculator) ClearAll() {
 	c.hist = ""
 	c.evaluated = false
 	c.lastOp = ""
-	c.lastVal = 0
+	c.lastVal = nil
 }
 
 // ToggleSign flips the sign of the final number (+/-).
@@ -935,7 +1033,7 @@ func (c *calculator) ToggleSign() {
 }
 
 // transformTrailing applies fn to the final number (for 1/x, x², √).
-func (c *calculator) transformTrailing(fn func(float64) (float64, string)) {
+func (c *calculator) transformTrailing(fn func(*big.Rat) (*big.Rat, string)) {
 	if c.err {
 		return
 	}
@@ -960,28 +1058,36 @@ func (c *calculator) transformTrailing(fn func(float64) (float64, string)) {
 
 // Inverse computes 1/(final number).
 func (c *calculator) Inverse() {
-	c.transformTrailing(func(v float64) (float64, string) {
-		if v == 0 {
-			return 0, "Cannot divide by zero"
+	c.transformTrailing(func(v *big.Rat) (*big.Rat, string) {
+		if v.Sign() == 0 {
+			return nil, "Cannot divide by zero"
 		}
-		return 1 / v, ""
+		return new(big.Rat).Inv(v), ""
 	})
 }
 
 // Square raises the final number to the square.
 func (c *calculator) Square() {
-	c.transformTrailing(func(v float64) (float64, string) {
-		return v * v, ""
+	c.transformTrailing(func(v *big.Rat) (*big.Rat, string) {
+		return new(big.Rat).Mul(v, v), ""
 	})
 }
 
-// Sqrt computes the root of the final number.
+// Sqrt computes the root of the final number. The root of a non-perfect
+// square is irrational, so it is rounded to maxSigDigits + 1 significant
+// digits before becoming a (terminating) decimal again.
 func (c *calculator) Sqrt() {
-	c.transformTrailing(func(v float64) (float64, string) {
-		if v < 0 {
-			return 0, "Invalid input"
+	c.transformTrailing(func(v *big.Rat) (*big.Rat, string) {
+		if v.Sign() < 0 {
+			return nil, "Invalid input"
 		}
-		return math.Sqrt(v), ""
+		f := new(big.Float).SetPrec(256).SetRat(v)
+		f.Sqrt(f)
+		r, ok := new(big.Rat).SetString(f.Text('g', maxSigDigits+1))
+		if !ok {
+			return nil, "Invalid input"
+		}
+		return r, ""
 	})
 }
 
@@ -991,7 +1097,7 @@ func (c *calculator) Equals() {
 		return
 	}
 	if c.evaluated {
-		if c.lastOp == "" {
+		if c.lastOp == "" || c.lastVal == nil {
 			return
 		}
 		a, _, ok := parseCanonNum(c.text, c.sep)
@@ -1003,8 +1109,7 @@ func (c *calculator) Equals() {
 			c.setErr("Cannot divide by zero")
 			return
 		}
-		c.hist = fmt.Sprintf("%s %s %s =",
-			groupExpression(c.text, c.sep), c.lastOp, c.fmtg(c.lastVal))
+		c.hist = fmt.Sprintf("%s %s %s =", c.text, c.lastOp, c.fmt(c.lastVal))
 		c.text = c.fmt(r)
 		return
 	}
@@ -1021,7 +1126,7 @@ func (c *calculator) Equals() {
 	if shown == "" {
 		return
 	}
-	c.hist = shown + "="
+	c.hist = c.text + "="
 	c.text = c.fmt(acc)
 	c.evaluated = true
 	c.lastOp, c.lastVal = lastOp, lastB
