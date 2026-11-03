@@ -9,7 +9,7 @@
 # applications menu. Running it again updates to the latest release.
 #
 #   sh install.sh                                  # latest release
-#   sh install.sh calc-0.1.0-linux-amd64.tar.gz    # install a local archive
+#   sh install.sh calc-0.1.1-linux-amd64.tar.gz    # install a local archive
 #   sh install.sh --uninstall
 set -eu
 
